@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'">
+<title>接收笔记 · Taube</title>
+<style>
+body{background:#f3f6f2;color:#19332e;font:16px/1.75 system-ui;margin:0}
+main{max-width:440px;margin:10vh auto;padding:32px}
+b,a{color:#166553}h1{font-size:32px;margin:.4em 0}
+#open,button{display:block;text-align:center;padding:13px 0;margin-top:14px;width:100%;border:0;border-radius:12px;background:#166553;color:white;text-decoration:none;font:inherit;cursor:pointer}
+button{color:#154a40;background:#dde9e3}small{display:block;margin-top:32px} [hidden]{display:none!important}
+</style>
+<main><b>Taube 笔记分享</b><h1>接收笔记与批注</h1>
+<p id="tip">请在安装了两个插件的设备上打开链接，核对笔记标题后选择「导入并阅读」。</p>
+<a id="open" hidden>在 Obsidian 中接收</a>
+<button hidden>复制分享链接</button>
+<p>微信或 QQ 无法跳转时，复制完整链接，在 Obsidian 命令面板选择「接收笔记」，粘贴后点「读取链接」。</p>
+<small>首次使用？<a href="https://github.com/w3330442790-sys/taube-share#readme">安装 Taube Markdown Tool 和 Taube 笔记分享</a>。链接含解密密钥，请只发给指定读者。</small>
+</main>
+<script>
+const code=location.hash.slice(1)
+if (/^[0-9a-f]{32}\.[0-9a-f]{64}$/.test(code)) {
+  const openLink=document.querySelector('#open')
+  openLink.href='obsidian://taube-share?code='+code
+  openLink.hidden=false
+  const copy=document.querySelector('button')
+  copy.hidden=false
+  copy.onclick=async()=>{
+    try {await navigator.clipboard.writeText(location.href);copy.textContent='已复制'}
+    catch {copy.textContent='请从地址栏复制完整链接'}
+  }
+} else document.querySelector('#tip').textContent='请打开包含 # 和后续密钥的完整分享链接。'
+</script></html>
