@@ -1,4 +1,4 @@
-const { Plugin, Modal, Setting, Notice, TFile, MarkdownView, normalizePath,
+const { Plugin, Modal, Setting, Notice, TFile, MarkdownView, normalizePath, requestUrl,
   arrayBufferToBase64, base64ToArrayBuffer } = require('obsidian')
 
 const format = 'taube-share/1'
@@ -210,6 +210,105 @@ async function restore(app, data) {
   return file
 }
 
+const landing = 'https://w3330442790-sys.github.io/taube-share/#'
+const protocol = 'obsidian://taube-share?code='
+const storage = id => 'https://filebin.net/' + id + '/note.bin'
+const hex = bytes => Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('')
+
+async function upload(data) {
+  const id = hex(crypto.getRandomValues(new Uint8Array(16)))
+  const key = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt'])
+  const iv = crypto.getRandomValues(new Uint8Array(12))
+  const bytes = new TextEncoder().encode(JSON.stringify(data))
+  const encrypted = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, bytes)
+  const packet = new Uint8Array(12 + encrypted.byteLength)
+  packet.set(iv)
+  packet.set(new Uint8Array(encrypted), 12)
+  const response = await requestUrl({ url: storage(id), method: 'POST', contentType: 'application/octet-stream',
+    body: packet.buffer, throw: false })
+  if (response.status < 200 || response.status >= 300 || response.json?.file?.bytes !== packet.length) {
+    throw Error('上传失败（' + response.status + '），请稍后重试或发送文件。')
+  }
+  const secret = hex(new Uint8Array(await crypto.subtle.exportKey('raw', key)))
+  return { link: landing + id + '.' + secret, expires: response.json.bin.expired_at }
+}
+
+async function download(input) {
+  const value = input.trim()
+  const prefix = [landing, protocol].find(p => value.startsWith(p))
+  const code = prefix && value.slice(prefix.length)
+  if (!code || !/^[0-9a-f]{32}\.[0-9a-f]{64}$/.test(code)) throw Error('请复制完整的 Taube 分享链接，包括 # 后的密钥。')
+  const [id, secret] = code.split('.')
+  const bytes = Uint8Array.from(secret.match(/../g), pair => parseInt(pair, 16))
+  const key = await crypto.subtle.importKey('raw', bytes, 'AES-GCM', false, ['decrypt'])
+  const response = await requestUrl({ url: storage(id), throw: false,
+    headers: { Accept: 'application/octet-stream', Cookie: 'verified=2024-05-24' } })
+  if (response.status !== 200) throw Error('无法下载，链接可能已过期（' + response.status + '）。')
+  const packet = response.arrayBuffer
+  if (response.headers['content-type']?.includes('text/html')) throw Error('临时存储返回网页，请稍后重试。')
+  try {
+    const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: packet.slice(0, 12) }, key, packet.slice(12))
+    return new TextDecoder().decode(plain)
+  } catch (error) {
+    throw Error('解密失败，请核对完整链接（' + packet.byteLength + ' 字节，' + error.name + '）。')
+  }
+}
+
+async function showLink(app, result) {
+  const dialog = new Modal(app)
+  dialog.setTitle('把链接发到微信或 QQ')
+  const box = dialog.contentEl
+  const status = box.createEl('p', { text: '点击复制，再粘贴到聊天窗口。' })
+  const field = box.createEl('textarea')
+  field.readOnly = true
+  field.value = result.link
+  field.rows = 4
+  field.style.width = '100%'
+  field.onclick = () => field.select()
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(result.link)
+      status.setText('链接已复制，去聊天窗口粘贴发送即可。')
+    } catch {
+      field.select()
+      status.setText('请手动复制下方完整链接。')
+    }
+  }
+  box.createEl('p', { text: '有效至 ' + new Date(result.expires).toLocaleString() + '。拿到链接的人均可解密。' })
+  box.createEl('p', { text: '对方打开链接 → 在 Obsidian 中接收 → 导入并阅读。无法跳转时，在插件「接收笔记」中粘贴链接。' })
+  new Setting(box).addButton(b => b.setCta().setButtonText('复制链接').onClick(copy))
+  dialog.open()
+  await copy()
+}
+
+class FileReady extends Modal {
+  constructor(app, path, text) {
+    super(app)
+    this.setTitle('发给同学')
+    const box = this.contentEl
+    const name = path.split('/').pop()
+    box.createEl('strong', { text: name })
+    const full = app.vault.adapter.getFullPath?.(path)
+    const file = new File([text], name, { type: 'application/octet-stream' })
+    if (navigator.canShare?.({ files: [file] })) {
+      new Setting(box).addButton(b => b.setCta().setButtonText('系统分享').onClick(() =>
+        run(() => navigator.share({ files: [file] }))))
+    }
+    if (full && window.require) {
+      new Setting(box).setName('微信或 QQ').setDesc('打开文件夹后，把选中的文件拖到聊天窗口发送。')
+        .addButton(b => b.setCta().setButtonText('定位文件').onClick(() =>
+          window.require('electron').shell.showItemInFolder(full)))
+    }
+    box.createEl('p', { text: path })
+    const help = '请先下载附件。在 Obsidian 启用 Taube Markdown Tool 和 Taube 笔记分享，点击左侧打开的箱子图标，选择「接收文件」，选中附件后点击「导入并阅读」。安装说明：https://github.com/w3330442790-sys/taube-share'
+    new Setting(box).setName('对方怎么接收').setDesc(help).addButton(b =>
+      b.setButtonText('复制接收说明').onClick(() => run(async () => {
+        await navigator.clipboard.writeText(help)
+        b.setButtonText('已复制')
+      })))
+  }
+}
+
 class Preview extends Modal {
   constructor(app, data, exporting, action) {
     super(app)
@@ -217,10 +316,20 @@ class Preview extends Modal {
     const box = this.contentEl
     box.createEl('h3', { text: data.title })
     box.createEl('p', { text: data.comments.length + ' 条批注及标记 · ' + data.images.length + ' 张图片' })
-    box.createEl('p', { text: exporting ? '文件包含完整正文和批注，未加密。保存后可直接发给对方。' : '只导入可信来源的文件。将创建独立副本并打开批注侧栏。' })
+    box.createEl('p', { text: exporting ? '生成链接时，正文、图片和批注在本机加密后临时上传到 Filebin。拿到链接的人均可解密。也可保存未加密文件离线发送。' : '只导入可信来源的文件。将创建独立副本并打开批注侧栏。' })
     if (data.skipped.length) box.createEl('p', { text: '未打包的嵌入内容：' + data.skipped.join('、') })
+    if (exporting) new Setting(box).setName('微信 / QQ 链接分享').addButton(b =>
+      b.setCta().setButtonText('生成并复制加密链接').onClick(async () => {
+        b.setDisabled(true).setButtonText('正在加密上传…')
+        await run(async () => {
+          const result = await upload(data)
+          this.close()
+          await showLink(app, result)
+        })
+        b.setDisabled(false).setButtonText('生成并复制加密链接')
+      }))
     new Setting(box).addButton(b => b.setButtonText('取消').onClick(() => this.close()))
-      .addButton(b => b.setCta().setButtonText(exporting ? '保存分享包' : '导入并阅读').onClick(async () => {
+      .addButton(b => b.setButtonText(exporting ? '保存分享包' : '导入并阅读').onClick(async () => {
         b.setDisabled(true)
         this.close()
         await run(action)
@@ -234,10 +343,11 @@ async function run(action) {
 
 module.exports = class TaubeShare extends Plugin {
   onload() {
+    this.registerObsidianProtocolHandler('taube-share', params => this.receive(protocol + params.code))
     this.addCommand({ id: 'export', name: '分享当前笔记（含侧栏批注）',
       editorCallback: (editor, view) => run(() => this.share(view.file, editor.getValue())) })
-    this.addCommand({ id: 'import', name: '导入分享包', callback: () => this.pick() })
-    this.addRibbonIcon('package-open', '导入 Taube 分享包', () => this.pick())
+    this.addCommand({ id: 'import', name: '接收笔记（导入分享包）', callback: () => this.receive() })
+    this.addRibbonIcon('package-open', '接收 Taube 分享', () => this.receive())
     this.registerEvent(this.app.workspace.on('file-menu', (menu, file) => {
       if (!(file instanceof TFile)) return
       if (file.extension === 'md') menu.addItem(item => item.setTitle('分享笔记与批注').setIcon('share-2')
@@ -248,6 +358,34 @@ module.exports = class TaubeShare extends Plugin {
       if (file.extension === 'taubeshare') menu.addItem(item => item.setTitle('导入分享包').setIcon('package-open')
         .onClick(() => run(async () => this.preview(await this.app.vault.read(file)))))
     }))
+  }
+
+  receive(link = '') {
+    const dialog = new Modal(this.app)
+    dialog.setTitle('接收笔记')
+    const field = dialog.contentEl.createEl('textarea')
+    field.placeholder = '在这里粘贴对方发来的完整链接'
+    field.style.width = '100%'
+    field.value = link
+    new Setting(dialog.contentEl).setName('加密分享链接')
+      .setDesc('点击读取即确认从 Filebin 下载。陌生文件可能有风险，请只接收来自可信发送者的链接。').addButton(b =>
+      b.setCta().setButtonText('读取链接').onClick(async () => {
+        b.setDisabled(true).setButtonText('下载解密中…')
+        await run(async () => {
+          taube(this.app)
+          const text = await download(field.value)
+          this.preview(text)
+          dialog.close()
+        })
+        b.setDisabled(false).setButtonText('读取链接')
+      }))
+    new Setting(dialog.contentEl).setName('微信、QQ 或邮件附件')
+      .setDesc('先把 .taubeshare 文件下载到设备，再选择它。')
+      .addButton(b => b.setButtonText('接收文件').onClick(() => {
+        dialog.close()
+        this.pick()
+      }))
+    dialog.open()
   }
 
   pick() {
@@ -271,8 +409,9 @@ module.exports = class TaubeShare extends Plugin {
       const vault = this.app.vault
       await prepareFolder(vault, outbox)
       const path = await unused(vault, outbox + '/' + titleFor(data.title), '.taubeshare')
-      await vault.create(path, JSON.stringify(data))
-      new Notice('分享包已保存至 ' + path, 10000)
+      const text = JSON.stringify(data)
+      await vault.create(path, text)
+      new FileReady(this.app, path, text).open()
     }).open()
   }
 }
