@@ -21,10 +21,11 @@ button{color:#154a40;background:#dde9e3}small{display:block;margin-top:32px} [hi
 </main>
 <script>
 const code=location.hash.slice(1)
-if (/^[0-9a-f]{32}\.[0-9a-f]{64}$/.test(code)) {
+if (/^(?:[0-9a-f]{32}|tmp-[a-zA-Z0-9_-]{1,64})\.[0-9a-f]{64}$/.test(code)) {
   const openLink=document.querySelector('#open')
   openLink.href='obsidian://taube-share?code='+code
   openLink.hidden=false
+  if (code.startsWith('tmp-')) document.querySelector('#tip').textContent='请先通过 BRAT 将 Taube 笔记分享更新至 1.1.1 或更高版本，再打开 Obsidian 读取链接。'
   const copy=document.querySelector('button')
   copy.hidden=false
   copy.onclick=async()=>{

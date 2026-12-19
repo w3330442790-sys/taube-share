@@ -215,8 +215,39 @@ const protocol = 'obsidian://taube-share?code='
 const storage = id => 'https://filebin.net/' + id + '/note.bin'
 const hex = bytes => Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('')
 
-async function upload(data) {
+async function filebinUpload(packet) {
   const id = hex(crypto.getRandomValues(new Uint8Array(16)))
+  const response = await requestUrl({ url: storage(id), method: 'POST', contentType: 'application/octet-stream',
+    body: packet.buffer, throw: false })
+  if (response.status === 507) throw Error('存储空间不足（507）')
+  if (response.status < 200 || response.status >= 300 || response.json?.file?.bytes !== packet.length) {
+    throw Error('上传失败（' + response.status + '）')
+  }
+  return { id, expires: response.json.bin.expired_at, provider: 'Filebin' }
+}
+
+async function temporaryUpload(packet) {
+  const form = new FormData()
+  form.append('expire', '172800')
+  form.append('file', new Blob([packet], { type: 'application/octet-stream' }), 'note.bin')
+  const post = new Request('https://tmpfiles.org/api/v1/upload', { method: 'POST', body: form })
+  const response = await requestUrl({ url: post.url, method: 'POST', body: await post.arrayBuffer(),
+    contentType: post.headers.get('content-type'), throw: false })
+  if (response.status < 200 || response.status >= 300) throw Error('上传失败（' + response.status + '）')
+  const match = /^https?:\/\/tmpfiles\.org\/([a-zA-Z0-9_-]{1,64})\/note\.bin$/.exec(response.json?.data?.url)
+  if (!match) throw Error('服务未返回有效文件地址')
+  return { id: 'tmp-' + match[1], expires: Date.now() + 172800000, provider: 'Tmpfiles' }
+}
+
+async function temporaryDownload(id) {
+  const page = await requestUrl({ url: 'https://tmpfiles.org/' + id + '/note.bin', throw: false })
+  if (page.status !== 200) throw Error('临时文件已过期或无法读取（' + page.status + '）')
+  const link = page.text.match(/href=["'](https:\/\/tmpfiles\.org\/dl\/[a-zA-Z0-9._-]+\/([a-zA-Z0-9_-]+)\/note\.bin)["']/)
+  if (!link || link[2] !== id) throw Error('未找到临时文件，请确认链接仍有效。')
+  return requestUrl({ url: link[1], throw: false })
+}
+
+async function upload(data, onFallback) {
   const key = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt'])
   const iv = crypto.getRandomValues(new Uint8Array(12))
   const bytes = new TextEncoder().encode(JSON.stringify(data))
@@ -224,24 +255,30 @@ async function upload(data) {
   const packet = new Uint8Array(12 + encrypted.byteLength)
   packet.set(iv)
   packet.set(new Uint8Array(encrypted), 12)
-  const response = await requestUrl({ url: storage(id), method: 'POST', contentType: 'application/octet-stream',
-    body: packet.buffer, throw: false })
-  if (response.status < 200 || response.status >= 300 || response.json?.file?.bytes !== packet.length) {
-    throw Error('上传失败（' + response.status + '），请稍后重试或发送文件。')
-  }
   const secret = hex(new Uint8Array(await crypto.subtle.exportKey('raw', key)))
-  return { link: landing + id + '.' + secret, expires: response.json.bin.expired_at }
+  let result
+  try {
+    result = await filebinUpload(packet)
+  } catch (first) {
+    onFallback()
+    try {
+      result = await temporaryUpload(packet)
+    } catch (second) {
+      throw Error('Filebin：' + first.message + '。Tmpfiles：' + second.message + '。可先保存分享包发送。')
+    }
+  }
+  return { ...result, link: landing + result.id + '.' + secret }
 }
 
 async function download(input) {
   const value = input.trim()
   const prefix = [landing, protocol].find(p => value.startsWith(p))
   const code = prefix && value.slice(prefix.length)
-  if (!code || !/^[0-9a-f]{32}\.[0-9a-f]{64}$/.test(code)) throw Error('请复制完整的 Taube 分享链接，包括 # 后的密钥。')
+  if (!code || !/^(?:[0-9a-f]{32}|tmp-[a-zA-Z0-9_-]{1,64})\.[0-9a-f]{64}$/.test(code)) throw Error('请复制完整的 Taube 分享链接，包括 # 后的密钥。')
   const [id, secret] = code.split('.')
   const bytes = Uint8Array.from(secret.match(/../g), pair => parseInt(pair, 16))
   const key = await crypto.subtle.importKey('raw', bytes, 'AES-GCM', false, ['decrypt'])
-  const response = await requestUrl({ url: storage(id), throw: false,
+  const response = id.startsWith('tmp-') ? await temporaryDownload(id.slice(4)) : await requestUrl({ url: storage(id), throw: false,
     headers: { Accept: 'application/octet-stream', Cookie: 'verified=2024-05-24' } })
   if (response.status !== 200) throw Error('无法下载，链接可能已过期（' + response.status + '）。')
   const packet = response.arrayBuffer
@@ -274,7 +311,8 @@ async function showLink(app, result) {
       status.setText('请手动复制下方完整链接。')
     }
   }
-  box.createEl('p', { text: '有效至 ' + new Date(result.expires).toLocaleString() + '。拿到链接的人均可解密。' })
+  box.createEl('p', { text: result.provider + ' · 预计有效至 ' + new Date(result.expires).toLocaleString() + '。拿到链接的人均可解密。' })
+  if (result.provider === 'Tmpfiles') box.createEl('p', { text: '请提醒对方将 Taube 笔记分享更新到 1.1.1 或更高版本。' })
   box.createEl('p', { text: '对方打开链接 → 在 Obsidian 中接收 → 导入并阅读。无法跳转时，在插件「接收笔记」中粘贴链接。' })
   new Setting(box).addButton(b => b.setCta().setButtonText('复制链接').onClick(copy))
   dialog.open()
@@ -316,13 +354,13 @@ class Preview extends Modal {
     const box = this.contentEl
     box.createEl('h3', { text: data.title })
     box.createEl('p', { text: data.comments.length + ' 条批注及标记 · ' + data.images.length + ' 张图片' })
-    box.createEl('p', { text: exporting ? '生成链接时，正文、图片和批注在本机加密后临时上传到 Filebin。拿到链接的人均可解密。也可保存未加密文件离线发送。' : '只导入可信来源的文件。将创建独立副本并打开批注侧栏。' })
+    box.createEl('p', { text: exporting ? '本机加密后上传至 Filebin，失败时自动切换到 Tmpfiles（约 48 小时）。拿到链接的人均可解密。离线分享包未加密。' : '只导入可信来源的文件。将创建独立副本并打开批注侧栏。' })
     if (data.skipped.length) box.createEl('p', { text: '未打包的嵌入内容：' + data.skipped.join('、') })
     if (exporting) new Setting(box).setName('微信 / QQ 链接分享').addButton(b =>
       b.setCta().setButtonText('生成并复制加密链接').onClick(async () => {
         b.setDisabled(true).setButtonText('正在加密上传…')
         await run(async () => {
-          const result = await upload(data)
+          const result = await upload(data, () => b.setButtonText('正在改用 Tmpfiles…'))
           this.close()
           await showLink(app, result)
         })
@@ -368,7 +406,7 @@ module.exports = class TaubeShare extends Plugin {
     field.style.width = '100%'
     field.value = link
     new Setting(dialog.contentEl).setName('加密分享链接')
-      .setDesc('点击读取即确认从 Filebin 下载。陌生文件可能有风险，请只接收来自可信发送者的链接。').addButton(b =>
+      .setDesc('点击读取即确认从 Filebin 或 Tmpfiles 下载。请只接收来自可信发送者的链接。').addButton(b =>
       b.setCta().setButtonText('读取链接').onClick(async () => {
         b.setDisabled(true).setButtonText('下载解密中…')
         await run(async () => {
