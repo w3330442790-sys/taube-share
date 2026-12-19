@@ -1,4 +1,4 @@
-const { Plugin, Modal, Setting, Notice, TFile, MarkdownView, normalizePath, requestUrl,
+const { Plugin, PluginSettingTab, Modal, Setting, Notice, TFile, MarkdownView, normalizePath, requestUrl,
   arrayBufferToBase64, base64ToArrayBuffer } = require('obsidian')
 
 const format = 'taube-share/1'
@@ -347,17 +347,592 @@ class FileReady extends Modal {
   }
 }
 
+// Local prototype: all desktop vaults of this OS user share one SQLite ledger.
+// Only the issuing vault lists a batch. No HTTP port or remote service is used.
+const oncePrefix = protocol + 'once-'
+const minute = 60000
+
+function supportsLocalTickets() {
+  try {
+    return typeof window.require?.('node:sqlite')?.DatabaseSync === 'function'
+  } catch {
+    return false
+  }
+}
+
+function onceCode(input) {
+  const raw = input.trim()
+  const token = raw.startsWith(oncePrefix) ? raw.slice(oncePrefix.length) : raw
+  if (!/^[a-f0-9]{64}$/.test(token)) throw Error('请粘贴完整的一次性链接或 64 位密钥。')
+  return token
+}
+
+class LocalShares {
+  constructor(app) {
+    if (!window.require || !app.vault.adapter.getBasePath) throw Error('一次性分享仅支持本机桌面端。')
+    const fs = window.require('node:fs')
+    const path = window.require('node:path')
+    const os = window.require('node:os')
+    this.crypto = window.require('node:crypto')
+    const folder = path.join(process.env.LOCALAPPDATA || os.homedir(), 'TaubeShareLocal')
+    fs.mkdirSync(folder, { recursive: true, mode: 0o700 })
+    this.owner = this.hash(app.vault.adapter.getBasePath())
+    const { DatabaseSync } = window.require('node:sqlite')
+    this.db = new DatabaseSync(path.join(folder, 'shares.sqlite'))
+    this.db.exec(`
+      PRAGMA busy_timeout=3000;
+      PRAGMA foreign_keys=ON;
+      PRAGMA secure_delete=ON;
+      CREATE TABLE IF NOT EXISTS packages(
+        id TEXT PRIMARY KEY, owner TEXT NOT NULL, title TEXT NOT NULL,
+        created INTEGER NOT NULL, packet BLOB
+      );
+      CREATE TABLE IF NOT EXISTS tickets(
+        id TEXT PRIMARY KEY, batch TEXT NOT NULL REFERENCES packages(id),
+        label TEXT NOT NULL, token TEXT, wrapped BLOB, expires INTEGER NOT NULL,
+        revoked INTEGER, claimed INTEGER, nickname TEXT, saved INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS batch_tickets ON tickets(batch);
+    `)
+  }
+
+  hash(value) {
+    return this.crypto.createHash('sha256').update(value).digest('hex')
+  }
+
+  transaction(action) {
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const result = action()
+      this.db.exec('COMMIT')
+      return result
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
+    }
+  }
+
+  seal(value, key) {
+    const iv = this.crypto.randomBytes(12)
+    const cipher = this.crypto.createCipheriv('aes-256-gcm', key, iv)
+    const body = Buffer.concat([cipher.update(value), cipher.final()])
+    return Buffer.concat([iv, cipher.getAuthTag(), body])
+  }
+
+  unseal(packet, key) {
+    const cipher = this.crypto.createDecipheriv('aes-256-gcm', key, packet.subarray(0, 12))
+    cipher.setAuthTag(packet.subarray(12, 28))
+    return Buffer.concat([cipher.update(packet.subarray(28)), cipher.final()])
+  }
+
+  issue(data, labels, expires) {
+    const names = labels.split(/[\n,，、]/).map(s => s.trim()).filter(Boolean)
+    if (!names.length || names.length > 100 || names.some(name => name.length > 60)) {
+      throw Error('请输入 1 到 100 位收件人，每个备注最多 60 字。')
+    }
+    if (new Set(names).size !== names.length) throw Error('收件人备注重复，请加上区分信息。')
+    if (!Number.isSafeInteger(expires) || expires <= Date.now()) throw Error('请选择未来的截止时间。')
+    const id = this.crypto.randomUUID()
+    const key = this.crypto.randomBytes(32)
+    const packet = this.seal(JSON.stringify(data), key)
+    return this.transaction(() => {
+      this.db.prepare('INSERT INTO packages VALUES(?,?,?,?,?)').run(id, this.owner, data.title, Date.now(), packet)
+      const add = this.db.prepare('INSERT INTO tickets(id,batch,label,token,wrapped,expires) VALUES(?,?,?,?,?,?)')
+      for (const name of names) {
+        const secret = this.crypto.randomBytes(32)
+        const token = secret.toString('hex')
+        add.run(this.hash(token), id, name, token, this.seal(key, secret), expires)
+      }
+      return id
+    })
+  }
+
+  list() {
+    return this.db.prepare(`SELECT p.title,p.created,t.id,t.batch,t.label,t.token,t.expires,
+      t.revoked,t.claimed,t.nickname,t.saved FROM packages p JOIN tickets t ON t.batch=p.id
+      WHERE p.owner=? ORDER BY p.created DESC,p.id,t.rowid`).all(this.owner)
+  }
+
+  available(token) {
+    const row = this.db.prepare(`SELECT t.id,p.title,t.expires,t.revoked,t.claimed
+      FROM tickets t JOIN packages p ON p.id=t.batch WHERE t.id=?`).get(this.hash(token))
+    if (!row) throw Error('这台电脑上未找到该密钥。请使用生成密钥的电脑和系统账号。')
+    if (row.revoked) throw Error('该密钥已撤销。')
+    if (row.claimed) throw Error('该密钥已使用，每个密钥只能领取一次。')
+    if (row.expires <= Date.now()) throw Error('密钥已过期，请联系发送者调整有效期。')
+    return row
+  }
+
+  claim(token, nickname) {
+    const name = nickname.trim()
+    if (!name || name.length > 40) throw Error('请填写 1 到 40 字的接收昵称。')
+    return this.transaction(() => {
+      const { id } = this.available(token)
+      const row = this.db.prepare(`SELECT t.wrapped,p.packet FROM tickets t
+        JOIN packages p ON p.id=t.batch WHERE t.id=?`).get(id)
+      const key = this.unseal(row.wrapped, Buffer.from(token, 'hex'))
+      const data = validate(JSON.parse(this.unseal(row.packet, key).toString('utf8')))
+      const now = Date.now()
+      const result = this.db.prepare(`UPDATE tickets SET claimed=?,nickname=?,token=NULL,wrapped=NULL
+        WHERE id=? AND claimed IS NULL AND revoked IS NULL AND expires>?`).run(now, name, id, now)
+      if (!result.changes) throw Error('密钥已失效。')
+      return { id, data }
+    })
+  }
+
+  clearUnused(id) {
+    this.db.prepare(`UPDATE packages SET packet=NULL WHERE id=(SELECT batch FROM tickets WHERE id=?)
+      AND NOT EXISTS (SELECT 1 FROM tickets WHERE batch=packages.id AND token IS NOT NULL)`).run(id)
+  }
+
+  saved(id) {
+    this.transaction(() => {
+      this.db.prepare('UPDATE tickets SET saved=? WHERE id=? AND claimed IS NOT NULL AND saved IS NULL').run(Date.now(), id)
+      this.clearUnused(id)
+    })
+  }
+
+  change(id, expires) {
+    if (expires !== null && (!Number.isSafeInteger(expires) || expires <= Date.now())) {
+      throw Error('请选择未来的截止时间。')
+    }
+    this.transaction(() => {
+      const update = expires === null ? 'revoked=?,token=NULL,wrapped=NULL' : 'expires=?'
+      const row = this.db.prepare(`UPDATE tickets SET ${update} WHERE id=? AND claimed IS NULL
+        AND revoked IS NULL AND batch IN (SELECT id FROM packages WHERE owner=?)`).run(expires ?? Date.now(), id, this.owner)
+      if (!row.changes) throw Error('密钥状态已变更，请刷新列表。')
+      if (expires === null) this.clearUnused(id)
+    })
+  }
+}
+
+function localDate(ms) {
+  return new Date(ms).toLocaleString('zh-CN', { hour12: false })
+}
+
+function expiryInput(box, value) {
+  const input = box.createEl('input', { type: 'datetime-local' })
+  input.value = new Date(value - new Date(value).getTimezoneOffset() * minute).toISOString().slice(0, 16)
+  input.setAttribute('aria-label', '到期时间')
+  return () => new Date(input.value).getTime()
+}
+
+function ticketState(row) {
+  if (row.saved) return '已保存'
+  if (row.claimed) return '已领取，待保存'
+  if (row.revoked) return '已撤销'
+  return row.expires <= Date.now() ? '已过期' : '未领取'
+}
+
+function manageTickets(plugin, box, batch = null) {
+  const store = plugin.localShares()
+  let query = ''
+  let state = ''
+  const controls = new Setting(box).setName('一次性分享记录（本机）')
+    .addButton(b => b.setButtonText('刷新').onClick(() => render()))
+  if (!batch) {
+    const filter = new Setting(box).setName('筛选')
+    filter.addSearch(s => s.setPlaceholder('笔记、备注或昵称').onChange(value => {
+      query = value.trim().toLowerCase()
+      render()
+    }))
+    filter.addDropdown(d => {
+      d.addOption('', '全部状态')
+      for (const label of ['未领取', '已领取，待保存', '已保存', '已过期', '已撤销']) d.addOption(label, label)
+      d.onChange(value => { state = value; render() })
+    })
+  }
+  const list = box.createDiv()
+  function render() {
+    list.empty()
+    const all = store.list().filter(r => !batch || r.batch === batch)
+    controls.setDesc('共 ' + all.length + ' 个密钥，已领取 ' + all.filter(r => r.claimed).length +
+      ' 个，已保存 ' + all.filter(r => r.saved).length + ' 个。昵称由对方填写。')
+    const rows = all.filter(r => (!state || ticketState(r) === state) &&
+      [r.title, r.label, r.nickname].some(s => s?.toLowerCase().includes(query)))
+    if (!rows.length) list.createEl('p', { text: all.length ? '没有匹配的记录。' : '打开笔记，在分享窗口选择「生成一次性密钥」。' })
+    let group
+    for (const row of rows) {
+      if (group !== row.batch) {
+        group = row.batch
+        list.createEl('h4', { text: row.title + ' · ' + localDate(row.created) })
+      }
+      const setting = new Setting(list).setName(row.label + ' · ' + ticketState(row))
+      const desc = setting.descEl
+      desc.createDiv({ text: '到期 ' + localDate(row.expires) })
+      if (row.claimed) desc.createDiv({ text: '昵称 ' + row.nickname + ' · 领取 ' + localDate(row.claimed) })
+      if (row.saved) desc.createDiv({ text: '保存 ' + localDate(row.saved) })
+      if (row.revoked) desc.createDiv({ text: '撤销 ' + localDate(row.revoked) })
+      if (!row.token) continue
+      if (row.expires > Date.now()) {
+        const copy = async link => {
+          store.available(row.token)
+          await navigator.clipboard.writeText((link ? oncePrefix : '') + row.token)
+          new Notice('已复制 ' + row.label + ' 的' + (link ? '专属链接' : '一次性密钥'))
+        }
+        setting.addButton(b => b.setButtonText('复制链接').setCta().onClick(() => run(() => copy(true))))
+        setting.addButton(b => b.setButtonText('复制密钥').onClick(() => run(() => copy(false))))
+      }
+      setting.addButton(b => b.setButtonText('管理').onClick(() => {
+        const edit = new Modal(plugin.app)
+        edit.setTitle('管理密钥 · ' + row.label)
+        const readDate = expiryInput(edit.contentEl, Math.max(row.expires, Date.now() + 60 * minute))
+        function apply(value) {
+          store.change(row.id, value)
+          edit.close()
+          render()
+        }
+        new Setting(edit.contentEl).setName('本机时间').addButton(btn =>
+          btn.setButtonText('保存有效期').setCta().onClick(() => run(() => apply(readDate()))))
+        new Setting(edit.contentEl).setName('永久撤销').setDesc('撤销后，此链接和密钥都无法再使用。')
+          .addButton(btn => btn.setButtonText('确认撤销').setWarning().onClick(() => run(() => apply(null))))
+        edit.open()
+      }))
+    }
+  }
+  render()
+}
+
+const offlineFormat = 'taube-offline/1'
+const historyKey = 'taube-share-offline-v1'
+const pendingKeys = new Set()
+
+function historyFor(app) {
+  return app.loadLocalStorage(historyKey) || { issued: [], uses: [] }
+}
+
+function randomSecret() {
+  return crypto.getRandomValues(new Uint8Array(16))
+}
+
+function readSecret(value) {
+  const key = value.trim().replace(/^TB-/i, '').replace(/[\s-]/g, '')
+  if (!/^[a-f0-9]{32}$/i.test(key)) throw Error('请粘贴完整的 TB 密钥。')
+  return Uint8Array.from(key.match(/../g), pair => parseInt(pair, 16))
+}
+
+async function keyId(bytes) {
+  return hex(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)))
+}
+
+async function encryptOffline(bytes, text, purpose) {
+  const key = await crypto.subtle.importKey('raw', bytes, 'AES-GCM', false, ['encrypt'])
+  const iv = crypto.getRandomValues(new Uint8Array(12))
+  const encoder = new TextEncoder()
+  const cipher = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: encoder.encode(purpose) },
+    key, encoder.encode(text))
+  const result = new Uint8Array(12 + cipher.byteLength)
+  result.set(iv)
+  result.set(new Uint8Array(cipher), 12)
+  return arrayBufferToBase64(result.buffer)
+}
+
+async function decryptOffline(bytes, encoded, purpose) {
+  const packet = base64ToArrayBuffer(encoded)
+  const key = await crypto.subtle.importKey('raw', bytes, 'AES-GCM', false, ['decrypt'])
+  try {
+    const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: packet.slice(0, 12),
+      additionalData: new TextEncoder().encode(purpose) }, key, packet.slice(12))
+    return JSON.parse(new TextDecoder().decode(plain))
+  } catch {
+    throw Error('密钥不匹配或文件损坏。')
+  }
+}
+
+async function createOffline(app, data, labels, once, expires) {
+  const names = labels.split(/[\n,，、]/).map(s => s.trim()).filter(Boolean)
+  if (!names.length) names.push('通用密钥')
+  if (names.length > 100 || new Set(names).size !== names.length || names.some(n => n.length > 60)) {
+    throw Error('每次最多生成 100 个密钥，备注应互不重复且不超过 60 字。')
+  }
+  if (expires !== null && (!Number.isSafeInteger(expires) || expires <= Date.now())) throw Error('请选择未来的到期时间。')
+  const contentKey = crypto.getRandomValues(new Uint8Array(32))
+  const packet = { format: offlineFormat, keys: {}, body: await encryptOffline(contentKey, JSON.stringify(data), 'note') }
+  const issued = []
+  const created = Date.now()
+  for (const label of names) {
+    const secret = randomSecret()
+    const id = await keyId(secret)
+    const access = { key: arrayBufferToBase64(contentKey.buffer), once, expires }
+    packet.keys[id] = await encryptOffline(secret, JSON.stringify(access), 'access')
+    issued.push({ id, label, key: 'TB-' + hex(secret), created, title: data.title, once, expires })
+  }
+  await prepareFolder(app.vault, outbox)
+  const path = await unused(app.vault, outbox + '/' + titleFor(data.title) + '-密钥版', '.taubeshare')
+  const file = await app.vault.create(path, JSON.stringify(packet))
+  try {
+    const history = historyFor(app)
+    history.issued.unshift(...issued.map(r => ({ ...r, path })))
+    app.saveLocalStorage(historyKey, history)
+  } catch (error) {
+    await app.vault.delete(file)
+    throw error
+  }
+  return path
+}
+
+async function unlockOffline(packet, value) {
+  const secret = readSecret(value)
+  const id = await keyId(secret)
+  if (!packet.keys?.[id]) throw Error('密钥与这份分享包不匹配。')
+  const access = await decryptOffline(secret, packet.keys[id], 'access')
+  if (access.expires && Date.now() >= access.expires) throw Error('密钥已过期。')
+  const data = validate(await decryptOffline(base64ToArrayBuffer(access.key), packet.body, 'note'))
+  return { data, secret, id, once: access.once, expires: access.expires }
+}
+
+async function useOffline(app, packet, value, nickname) {
+  const { data, secret, id, once, expires } = await unlockOffline(packet, value)
+  if (pendingKeys.has(id)) throw Error('正在导入，请稍候。')
+  pendingKeys.add(id)
+  try {
+    if (once && historyFor(app).uses.some(e => e.id === id && e.local)) throw Error('该密钥在本库已使用。')
+    if (expires && Date.now() >= expires) throw Error('密钥已过期。')
+    const event = { id, uid: hex(randomSecret()), nickname: nickname.trim().slice(0, 40) || '匿名', time: Date.now() }
+    const proof = await encryptOffline(secret, JSON.stringify(event), 'receipt')
+    const receipt = 'TBR1.' + id + '.' + proof
+    await restore(app, data)
+    const history = historyFor(app)
+    history.uses.unshift({ ...event, receipt, title: data.title, local: true })
+    app.saveLocalStorage(historyKey, history)
+    return receipt
+  } finally {
+    pendingKeys.delete(id)
+  }
+}
+
+async function recordReceipt(app, input) {
+  const receipt = input.trim()
+  const [prefix, id, proof, extra] = receipt.split('.')
+  const issued = historyFor(app).issued.find(r => r.id === id)
+  if (prefix !== 'TBR1' || !issued || !proof || extra !== undefined) throw Error('请粘贴本库签发密钥对应的完整回执。')
+  const event = await decryptOffline(readSecret(issued.key), proof, 'receipt')
+  if (event.id !== id || !/^[0-9a-f]{32}$/.test(event.uid) || typeof event.nickname !== 'string' ||
+      !Number.isSafeInteger(event.time)) throw Error('回执格式错误。')
+  const history = historyFor(app)
+  if (history.uses.some(r => r.id === id && r.uid === event.uid)) return false
+  history.uses.unshift({ id, uid: event.uid, nickname: event.nickname.slice(0, 40), time: event.time, local: false })
+  app.saveLocalStorage(historyKey, history)
+  return true
+}
+
+function copyOffline(button, value, label) {
+  button.setButtonText(label).onClick(() => run(async () => {
+    await navigator.clipboard.writeText(value)
+    new Notice(label.replace('复制', '已复制'))
+  }))
+}
+
+function offlineHistory(app, box, onlyPath) {
+  box.empty()
+  const history = historyFor(app)
+  const issued = history.issued.filter(r => !onlyPath || r.path === onlyPath)
+  if (!onlyPath) {
+    box.createEl('h3', { text: '离线密钥 · 使用次数' })
+    box.createEl('p', { text: '每次成功导入计一次。其他设备的次数需要手动录入回执，重复回执只计一次。记录保存在本设备的当前库。' })
+    const field = box.createEl('textarea')
+    field.placeholder = '粘贴对方发来的 TBR1 回执'
+    field.style.width = '100%'
+    new Setting(box).addButton(b => b.setButtonText('录入回执').onClick(() => run(async () => {
+      const added = await recordReceipt(app, field.value)
+      new Notice(added ? '已记录 1 次使用' : '这份回执已统计')
+      offlineHistory(app, box)
+    }))).addButton(b => b.setButtonText('刷新').onClick(() => offlineHistory(app, box)))
+  }
+  const groups = new Map()
+  for (const row of issued) {
+    if (!groups.has(row.path)) groups.set(row.path, [])
+    groups.get(row.path).push(row)
+  }
+  for (const [path, rows] of groups) {
+    const file = new Setting(box).setName(rows[0].title).setDesc(path)
+    if (window.require && app.vault.adapter.getFullPath) {
+      file.addButton(b => b.setButtonText('定位文件').onClick(() =>
+        window.require('electron').shell.showItemInFolder(app.vault.adapter.getFullPath(path))))
+    }
+    for (const row of rows) {
+      const uses = history.uses.filter(r => r.id === row.id)
+      const local = uses.filter(r => r.local).length
+      const limit = row.once ? '本设备每库限一次' : '可重复使用'
+      const expiry = row.expires ? '到期 ' + localDate(row.expires) : '长期有效'
+      const item = new Setting(box).setName(row.label + ' · 已记录 ' + uses.length + ' 次')
+        .setDesc(limit + ' · ' + expiry + ' · 本库 ' + local + ' 次，外部回执 ' + (uses.length - local) + ' 次')
+      item.addButton(b => copyOffline(b, row.key, '复制密钥'))
+      if (uses.length) {
+        const details = box.createEl('details')
+        details.createEl('summary', { text: '使用明细' })
+        for (const entry of uses) details.createDiv({ text: localDate(entry.time) + ' · ' + entry.nickname + (entry.local ? '（本库）' : '（回执）') })
+      }
+    }
+  }
+  if (!onlyPath) {
+    const local = history.uses.filter(r => r.local)
+    if (local.length) box.createEl('h4', { text: '本库已保存 · ' + local.length + ' 次' })
+    const byKey = new Map()
+    for (const entry of local) {
+      if (!byKey.has(entry.id)) byKey.set(entry.id, [])
+      byKey.get(entry.id).push(entry)
+    }
+    for (const entries of byKey.values()) {
+      const details = box.createEl('details')
+      details.createEl('summary', { text: entries[0].title + ' · 已使用 ' + entries.length + ' 次 · ' + entries[0].id.slice(0, 8) })
+      for (const entry of entries) {
+        new Setting(details).setName(localDate(entry.time) + ' · ' + entry.nickname)
+          .addButton(b => copyOffline(b, entry.receipt, '复制回执'))
+      }
+    }
+    if (!local.length && !issued.length) box.createEl('p', { text: '打开笔记，选择「分享笔记与批注 → 生成离线密钥」。' })
+  }
+}
+
+function offlineIssue(app, data) {
+  const dialog = new Modal(app)
+  dialog.setTitle('离线密钥 · ' + data.title)
+  const box = dialog.contentEl
+  const names = box.createEl('textarea')
+  names.placeholder = '每行一位收件人，留空生成一个通用密钥'
+  names.style.width = '100%'
+  names.rows = 3
+  let once = false
+  new Setting(box).setName('本设备每库限用一次').setDesc('关闭后可重复导入，每次成功保存都会计数。')
+    .addToggle(toggle => toggle.setValue(false).onChange(v => { once = v }))
+  const date = new Setting(box).setName('到期时间').setDesc('留空长期有效。离线发出后无法远程更改。')
+  const field = date.controlEl.createEl('input', { type: 'datetime-local' })
+  new Setting(box).addButton(b => b.setCta().setButtonText('生成加密文件和密钥').onClick(async () => {
+    b.setDisabled(true)
+    await run(async () => {
+      const path = await createOffline(app, data, names.value, once, field.value ? new Date(field.value).getTime() : null)
+      dialog.setTitle('把同一份文件和各自的密钥发给对方')
+      box.empty()
+      box.createEl('p', { text: '对方在「接收笔记」选择文件，输入密钥即可保存。密钥和次数可在插件设置中查看。' })
+      offlineHistory(app, box.createDiv(), path)
+    })
+    b.setDisabled(false)
+  }))
+  dialog.open()
+}
+
+function offlineReceive(app, packet, value = '') {
+  const dialog = new Modal(app)
+  dialog.setTitle('输入离线密钥')
+  const box = dialog.contentEl
+  const key = box.createEl('input', { type: 'text' })
+  key.placeholder = '粘贴 TB- 开头的密钥'
+  key.style.width = '100%'
+  key.value = value
+  const nickname = box.createEl('input', { type: 'text' })
+  nickname.placeholder = '回执昵称（可选）'
+  nickname.maxLength = 40
+  box.createEl('p', { text: '保存成功后自动记录本库次数。可手动复制回执给发送人。' })
+  new Setting(box).addButton(b => b.setCta().setButtonText('解锁并保存').onClick(async () => {
+    b.setDisabled(true)
+    await run(async () => {
+      const receipt = await useOffline(app, packet, key.value, nickname.value)
+      const id = receipt.split('.')[1]
+      const count = historyFor(app).uses.filter(row => row.local && row.id === id).length
+      dialog.setTitle('已保存 · 此密钥在本库已使用 ' + count + ' 次')
+      box.empty()
+      new Setting(box).setName('需要发送人统计时，将回执发给对方。')
+        .addButton(btn => copyOffline(btn, receipt, '复制回执'))
+        .addButton(btn => btn.setButtonText('完成').onClick(() => dialog.close()))
+    })
+    b.setDisabled(false)
+  }))
+  dialog.open()
+}
+
+class ShareSettings extends PluginSettingTab {
+  constructor(plugin) {
+    super(plugin.app, plugin)
+    this.plugin = plugin
+  }
+
+  display() {
+    this.containerEl.empty()
+    offlineHistory(this.plugin.app, this.containerEl.createDiv())
+    if (supportsLocalTickets() && this.plugin.localShares().list().length) manageTickets(this.plugin, this.containerEl.createDiv())
+  }
+}
+
+function issueDialog(plugin, data) {
+  const box = new Modal(plugin.app)
+  box.setTitle('一次性分享 · ' + data.title)
+  const body = box.contentEl
+  body.createEl('p', { text: '仅限本机测试。每位收件人生成一条专属链接和对应密钥，两者共用一次领取机会。' })
+  const names = body.createEl('textarea')
+  names.placeholder = '填写收件人备注，每行一人，例如小王、小李'
+  names.rows = 4
+  names.style.width = '100%'
+  body.createEl('p', { text: '到期时间（本机时间）' })
+  const expiry = expiryInput(body, Date.now() + 1440 * minute)
+  new Setting(body).addButton(b => b.setCta().setButtonText('为每人生成密钥').onClick(() => run(() => {
+    const id = plugin.localShares().issue(data, names.value, expiry())
+    body.empty()
+    box.setTitle('专属链接与密钥')
+    body.createEl('p', { text: '链接仅能在本机使用。之后可从「设置 → Taube 笔记分享」查看领取和保存记录。' })
+    manageTickets(plugin, body, id)
+  })))
+  box.open()
+}
+
+function redeemDialog(plugin, value) {
+  const token = onceCode(value)
+  const store = plugin.localShares()
+  const info = store.available(token)
+  const box = new Modal(plugin.app)
+  box.setTitle('领取并保存 · ' + info.title)
+  const body = box.contentEl
+  body.createEl('p', { text: '有效至 ' + localDate(info.expires) + '。确认后密钥立即核销，发送者将看到你填写的昵称、领取时间及保存结果。' })
+  const name = body.createEl('input', { type: 'text' })
+  name.placeholder = '填写接收昵称'
+  name.maxLength = 40
+  const message = body.createEl('p')
+  let claim
+  let written = false
+  new Setting(body).addButton(b => b.setCta().setButtonText('确认领取并保存').onClick(async () => {
+    b.setDisabled(true)
+    try {
+      taube(plugin.app)
+      if (!claim) claim = store.claim(token, name.value)
+      name.disabled = true
+      if (!written) {
+        await restore(plugin.app, claim.data)
+        written = true
+      }
+      store.saved(claim.id)
+      box.close()
+    } catch (error) {
+      message.setText(error.message + (claim ? ' 请保留此窗口并重试。' : ''))
+      if (claim) b.setButtonText(written ? '重试保存回执' : '重试写入笔记')
+      b.setDisabled(false)
+    }
+  }))
+  box.open()
+}
+
 class Preview extends Modal {
-  constructor(app, data, exporting, action) {
+  constructor(app, data, exporting, action, plugin) {
     super(app)
     this.setTitle(exporting ? '分享当前笔记' : '导入分享包')
     const box = this.contentEl
     box.createEl('h3', { text: data.title })
     box.createEl('p', { text: data.comments.length + ' 条批注及标记 · ' + data.images.length + ' 张图片' })
-    box.createEl('p', { text: exporting ? '本机加密后上传至 Filebin，失败时自动切换到 Tmpfiles（约 48 小时）。拿到链接的人均可解密。离线分享包未加密。' : '只导入可信来源的文件。将创建独立副本并打开批注侧栏。' })
+    box.createEl('p', { text: exporting ? '密钥版在本机生成，不上传。下方「保存普通文件」生成无需密钥的明文副本。' : '只导入可信来源的文件。将创建独立副本并打开批注侧栏。' })
     if (data.skipped.length) box.createEl('p', { text: '未打包的嵌入内容：' + data.skipped.join('、') })
-    if (exporting) new Setting(box).setName('微信 / QQ 链接分享').addButton(b =>
-      b.setCta().setButtonText('生成并复制加密链接').onClick(async () => {
+    if (exporting) new Setting(box).setName('离线加密分享').setDesc('一份文件，可给多人分别生成密钥。')
+      .addButton(b => b.setCta().setButtonText('生成离线密钥').onClick(() => {
+        this.close()
+        offlineIssue(app, data)
+      }))
+    if (exporting && supportsLocalTickets()) new Setting(box).setName('旧版一次性密钥 · 仅本机')
+      .setDesc('在本机设置收件人、有效期并查看保存记录。')
+      .addButton(b => b.setButtonText('生成一次性密钥').onClick(() => run(() => {
+        plugin.localShares()
+        this.close()
+        issueDialog(plugin, data)
+      })))
+    if (exporting) new Setting(box).setName('普通链接 · 需要联网').setDesc('点击后上传密文到 Filebin 或 Tmpfiles，不统计次数。').addButton(b =>
+      b.setButtonText('生成并复制加密链接').onClick(async () => {
         b.setDisabled(true).setButtonText('正在加密上传…')
         await run(async () => {
           const result = await upload(data, () => b.setButtonText('正在改用 Tmpfiles…'))
@@ -367,7 +942,7 @@ class Preview extends Modal {
         b.setDisabled(false).setButtonText('生成并复制加密链接')
       }))
     new Setting(box).addButton(b => b.setButtonText('取消').onClick(() => this.close()))
-      .addButton(b => b.setButtonText(exporting ? '保存分享包' : '导入并阅读').onClick(async () => {
+      .addButton(b => b.setButtonText(exporting ? '保存普通文件' : '导入并阅读').onClick(async () => {
         b.setDisabled(true)
         this.close()
         await run(action)
@@ -380,7 +955,26 @@ async function run(action) {
 }
 
 module.exports = class TaubeShare extends Plugin {
+  localShares() {
+    if (!this.ledger) this.ledger = new LocalShares(this.app)
+    return this.ledger
+  }
+
   onload() {
+    this.addSettingTab(new ShareSettings(this))
+    this.addCommand({ id: 'offline-history', name: '查看密钥使用次数', callback: () => {
+      const box = new Modal(this.app)
+      box.setTitle('离线分享记录')
+      offlineHistory(this.app, box.contentEl)
+      box.open()
+    } })
+    this.register(() => this.ledger?.db.close())
+    this.addCommand({ id: 'manage-local', name: '管理一次性分享（本机）', callback: () => run(() => {
+      const box = new Modal(this.app)
+      box.setTitle('分享管理')
+      manageTickets(this, box.contentEl)
+      box.open()
+    }) })
     this.registerObsidianProtocolHandler('taube-share', params => this.receive(protocol + params.code))
     this.addCommand({ id: 'export', name: '分享当前笔记（含侧栏批注）',
       editorCallback: (editor, view) => run(() => this.share(view.file, editor.getValue())) })
@@ -399,18 +993,42 @@ module.exports = class TaubeShare extends Plugin {
   }
 
   receive(link = '') {
+    if (link.startsWith(oncePrefix)) return run(() => redeemDialog(this, link))
     const dialog = new Modal(this.app)
     dialog.setTitle('接收笔记')
     const field = dialog.contentEl.createEl('textarea')
-    field.placeholder = '在这里粘贴对方发来的完整链接'
+    field.placeholder = '粘贴 TB 密钥，或先选文件再输入密钥'
     field.style.width = '100%'
     field.value = link
-    new Setting(dialog.contentEl).setName('加密分享链接')
+    new Setting(dialog.contentEl).setName('离线密钥版').setDesc('本库生成的文件可直接输入密钥。其他设备请先选择收到的 .taubeshare 文件。')
+      .addButton(b => b.setButtonText('使用密钥').setCta().onClick(() => run(async () => {
+        const id = await keyId(readSecret(field.value))
+        const issued = historyFor(this.app).issued.find(row => row.id === id)
+        const file = issued && this.app.vault.getFileByPath(issued.path)
+        if (!file) throw Error('本库找不到对应文件，请点「选择文件」打开收到的密钥版分享包。')
+        this.preview(await this.app.vault.read(file), field.value)
+        dialog.close()
+      })))
+      .addButton(b => b.setButtonText('选择文件').onClick(() => {
+        dialog.close()
+        this.pick(field.value)
+      }))
+    if (supportsLocalTickets()) new Setting(dialog.contentEl).setName('一次性密钥或专属链接（本机）')
+      .addButton(b => b.setButtonText('查看并领取').onClick(() => run(() => {
+        redeemDialog(this, field.value)
+        dialog.close()
+      })))
+    new Setting(dialog.contentEl).setName('普通加密分享链接')
       .setDesc('点击读取即确认从 Filebin 或 Tmpfiles 下载。请只接收来自可信发送者的链接。').addButton(b =>
       b.setCta().setButtonText('读取链接').onClick(async () => {
         b.setDisabled(true).setButtonText('下载解密中…')
         await run(async () => {
           taube(this.app)
+          if (field.value.trim().startsWith(oncePrefix) || /^[a-f0-9]{64}$/.test(field.value.trim())) {
+            redeemDialog(this, field.value)
+            dialog.close()
+            return
+          }
           const text = await download(field.value)
           this.preview(text)
           dialog.close()
@@ -426,18 +1044,20 @@ module.exports = class TaubeShare extends Plugin {
     dialog.open()
   }
 
-  pick() {
+  pick(key = '') {
     const input = document.createElement('input')
     input.type = 'file'
     input.onchange = () => run(async () => {
-      if (input.files[0]) this.preview(await input.files[0].text())
+      if (input.files[0]) this.preview(await input.files[0].text(), key)
     })
     input.click()
   }
 
-  preview(text) {
+  preview(text, key = '') {
     taube(this.app)
-    const data = validate(JSON.parse(text))
+    const parsed = JSON.parse(text)
+    if (parsed?.format === offlineFormat) return offlineReceive(this.app, parsed, key)
+    const data = validate(parsed)
     new Preview(this.app, data, false, () => restore(this.app, data)).open()
   }
 
@@ -450,6 +1070,6 @@ module.exports = class TaubeShare extends Plugin {
       const text = JSON.stringify(data)
       await vault.create(path, text)
       new FileReady(this.app, path, text).open()
-    }).open()
+    }, this).open()
   }
 }

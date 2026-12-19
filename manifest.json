@@ -1,9 +1,9 @@
 {
   "id": "taube-share",
   "name": "Taube 笔记分享",
-  "version": "1.1.1",
+  "version": "1.2.0",
   "minAppVersion": "1.8.7",
-  "description": "打包和导入 Markdown 笔记、插图与 Taube Markdown Tool 侧栏批注。",
+  "description": "分享 Markdown 笔记、图片和 Taube 侧栏批注，支持离线密钥、使用次数统计和保存回执。",
   "author": "taube",
   "isDesktopOnly": false
 }
