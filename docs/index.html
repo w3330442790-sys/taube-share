@@ -13,10 +13,10 @@ b,a{color:#166553}h1{font-size:32px;margin:.4em 0}
 button{color:#154a40;background:#dde9e3}small{display:block;margin-top:32px} [hidden]{display:none!important}
 </style>
 <main><b>Taube 笔记分享</b><h1>接收笔记与批注</h1>
-<p id="tip">请在安装了两个插件的设备上打开链接，核对笔记标题后选择「导入并阅读」。</p>
+<p id="tip">请在已安装 Taube Markdown Tool 和 Taube 笔记分享 1.4.0（或更新版本）的设备上打开链接，核对笔记标题后选择「导入并阅读」。</p>
 <a id="open" hidden>在 Obsidian 中接收</a>
 <button hidden>复制分享链接</button>
-<p>微信或 QQ 无法跳转时，复制完整链接，在 Obsidian 命令面板选择「接收笔记」，粘贴后点「读取链接」。</p>
+<p>微信或 QQ 无法跳转时，复制完整链接，在 Obsidian 的「接收笔记」或「设置 → Taube 笔记分享 → 一键接收」里粘贴后点「粘贴并导入」。</p>
 <small>首次使用？<a href="https://github.com/w3330442790-sys/taube-share#readme">安装 Taube Markdown Tool 和 Taube 笔记分享</a>。链接含解密密钥，请只发给指定读者。</small>
 </main>
 <script>
@@ -25,7 +25,7 @@ if (/^(?:[0-9a-f]{32}|tmp-[a-zA-Z0-9_-]{1,64})\.[0-9a-f]{64}$/.test(code)) {
   const openLink=document.querySelector('#open')
   openLink.href='obsidian://taube-share?code='+code
   openLink.hidden=false
-  if (code.startsWith('tmp-')) document.querySelector('#tip').textContent='请先通过 BRAT 将 Taube 笔记分享更新至 1.1.1 或更高版本，再打开 Obsidian 读取链接。'
+  if (code.startsWith('tmp-')) document.querySelector('#tip').textContent='请先通过 BRAT 将 Taube 笔记分享更新至最新版本，再打开 Obsidian 接收。'
   const copy=document.querySelector('button')
   copy.hidden=false
   copy.onclick=async()=>{

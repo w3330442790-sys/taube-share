@@ -5,6 +5,12 @@ const format = 'taube-share/1'
 const imageType = /^(png|jpe?g|gif|webp|bmp|avif)$/i
 const outbox = 'Taube 分享/发件箱'
 const inbox = 'Taube 分享/收到的笔记'
+const shareCodePrefix = 'TBS1'
+const shareCodePurpose = 'share-code'
+const shareCodeLimit = 2000000
+const shareCodeWarn = 30000
+const shareCodeMaxPlain = 64 * 1024 * 1024
+const shareCodeGuide = '在 Obsidian「设置 → Taube 笔记分享 → 一键接收」整段粘贴并导入（若看不到「一键接收」，请先把插件更新到最新版）：\n'
 
 function taube(app) {
   const tool = app.plugins.getPlugin?.('taube-markdown-tool') || app.plugins.plugins?.['taube-markdown-tool']
@@ -313,10 +319,189 @@ async function showLink(app, result) {
   }
   box.createEl('p', { text: result.provider + ' · 预计有效至 ' + new Date(result.expires).toLocaleString() + '。拿到链接的人均可解密。' })
   if (result.provider === 'Tmpfiles') box.createEl('p', { text: '请提醒对方将 Taube 笔记分享更新到 1.1.1 或更高版本。' })
-  box.createEl('p', { text: '对方打开链接 → 在 Obsidian 中接收 → 导入并阅读。无法跳转时，在插件「接收笔记」中粘贴链接。' })
+  box.createEl('p', { text: '对方打开链接 → 在 Obsidian 中接收 → 点「粘贴并导入」→ 导入并阅读。无法跳转时，在「一键接收」里粘贴链接。' })
   new Setting(box).addButton(b => b.setCta().setButtonText('复制链接').onClick(copy))
   dialog.open()
   await copy()
+}
+
+function base64UrlEncode(bytes) {
+  const buffer = bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength ? bytes.buffer : bytes.slice().buffer
+  return arrayBufferToBase64(buffer).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+}
+
+function base64UrlDecode(value) {
+  if (!/^[A-Za-z0-9_-]+$/.test(value)) throw Error('分享码格式有误。')
+  const base = value.replace(/-/g, '+').replace(/_/g, '/')
+  return new Uint8Array(base64ToArrayBuffer(base + '='.repeat((4 - base.length % 4) % 4)))
+}
+
+async function compressShareBytes(bytes) {
+  const stream = new Blob([bytes]).stream().pipeThrough(new CompressionStream('gzip'))
+  return new Uint8Array(await new Response(stream).arrayBuffer())
+}
+
+async function decompressShareBytes(bytes) {
+  const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))
+  const reader = stream.getReader()
+  const chunks = []
+  let total = 0
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    total += value.byteLength
+    if (total > shareCodeMaxPlain) {
+      await reader.cancel()
+      throw Error('分享码解压后的内容过大。')
+    }
+    chunks.push(value)
+  }
+  const result = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    result.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return result
+}
+
+async function encryptShareBytes(secret, bytes, purpose) {
+  const key = await crypto.subtle.importKey('raw', secret, 'AES-GCM', false, ['encrypt'])
+  const iv = crypto.getRandomValues(new Uint8Array(12))
+  const cipher = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: new TextEncoder().encode(purpose) },
+    key, bytes)
+  const result = new Uint8Array(12 + cipher.byteLength)
+  result.set(iv)
+  result.set(new Uint8Array(cipher), 12)
+  return result
+}
+
+async function decryptShareBytes(secret, packet, purpose) {
+  const key = await crypto.subtle.importKey('raw', secret, 'AES-GCM', false, ['decrypt'])
+  const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: packet.slice(0, 12),
+    additionalData: new TextEncoder().encode(purpose) }, key, packet.slice(12))
+  return new Uint8Array(plain)
+}
+
+function extractShareCode(value) {
+  const compact = value.trim().replace(/\s+/g, '')
+  const match = /TBS1\.[a-f0-9]{32}\.[A-Za-z0-9_-]+/i.exec(compact)
+  return match ? match[0] : ''
+}
+
+async function createShareCode(data) {
+  let bytes = new TextEncoder().encode(JSON.stringify(data))
+  if (typeof CompressionStream === 'function' && typeof DecompressionStream === 'function') {
+    try { bytes = await compressShareBytes(bytes) } catch {}
+  }
+  const secret = randomSecret()
+  const packet = await encryptShareBytes(secret, bytes, shareCodePurpose)
+  const code = shareCodePrefix + '.' + hex(secret) + '.' + base64UrlEncode(packet)
+  if (code.length > shareCodeLimit) {
+    throw Error('分享码约 ' + Math.ceil(code.length / 1024) + ' KB，超过单次复制上限。请改用「普通链接」或离线文件。')
+  }
+  return code
+}
+
+async function decodeShareCode(value) {
+  const code = extractShareCode(value)
+  if (!code) throw Error('没有识别到 Taube 分享码。')
+  if (code.length > shareCodeLimit) throw Error('分享码过长，无法读取。')
+  const parts = code.split('.')
+  if (parts.length !== 3) throw Error('分享码格式有误。')
+  const secret = Uint8Array.from(parts[1].match(/../g), pair => parseInt(pair, 16))
+  let packet
+  try { packet = base64UrlDecode(parts[2]) } catch { throw Error('分享码格式有误。') }
+  let plain
+  try { plain = await decryptShareBytes(secret, packet, shareCodePurpose) } catch {
+    throw Error('分享码不完整或已损坏。请确认复制了完整内容；如果是聊天软件截断了消息，请让发送方改用「普通链接」或离线文件。')
+  }
+  let raw = plain
+  if (plain.length >= 2 && plain[0] === 0x1f && plain[1] === 0x8b) {
+    if (typeof DecompressionStream !== 'function') throw Error('这份分享码需要更新版本的 Obsidian 才能解压。')
+    try { raw = await decompressShareBytes(plain) } catch (error) {
+      if (error.message === '分享码解压后的内容过大。') throw error
+      throw Error('分享码解压失败，请更新 Obsidian 后重试。')
+    }
+  }
+  let parsed
+  try { parsed = JSON.parse(new TextDecoder().decode(raw)) } catch { throw Error('分享码内容无法解析。') }
+  try { return validate(parsed) } catch { throw Error('分享码内容格式不正确。') }
+}
+
+async function inputOrClipboard(field) {
+  const typed = field.value.trim()
+  if (typed) return typed
+  let text = ''
+  try { text = (await navigator.clipboard.readText()).trim() } catch {
+    throw Error('无法读取剪贴板，请先把分享码粘贴到输入框。')
+  }
+  if (!text) throw Error('剪贴板里没有内容，请先把分享码粘贴到输入框。')
+  field.value = text
+  return text
+}
+
+async function importSharedText(plugin, value) {
+  const text = value.trim()
+  if (!text) throw Error('请先粘贴分享码或加密链接。')
+  if (text.startsWith(oncePrefix) || /^[a-f0-9]{64}$/.test(text)) {
+    if (!supportsLocalTickets()) throw Error('旧版一次性密钥仅支持本机桌面端。')
+    redeemDialog(plugin, text)
+    return
+  }
+  taube(plugin.app)
+  if (extractShareCode(text)) {
+    const data = await decodeShareCode(text)
+    await restore(plugin.app, data)
+    return
+  }
+  if (text.startsWith(landing) || text.startsWith(protocol)) {
+    const downloaded = await download(text)
+    plugin.preview(downloaded)
+    return
+  }
+  const keyText = text.replace(/[\s-]/g, '').replace(/^TB/i, '')
+  if (/^[a-f0-9]{32}$/i.test(keyText)) {
+    throw Error('这是离线密钥，不是分享码。请在「接收笔记」窗口里用「使用密钥」或「选择文件」导入对应的密钥版分享包。')
+  }
+  throw Error('没有识别到 Taube 分享码或加密链接。请确认复制了完整内容。')
+}
+
+async function copyShareText(app, code) {
+  const text = shareCodeGuide + code
+  const kb = Math.max(1, Math.ceil(code.length / 1024))
+  const large = code.length > shareCodeWarn
+  try {
+    await navigator.clipboard.writeText(text)
+    new Notice('分享码已复制（约 ' + kb + ' KB）' + (large
+      ? '。内容较长，聊天软件可能截断；粘贴不完整时请改用加密链接或离线文件。' : ''), large ? 12000 : 6000)
+    return
+  } catch {}
+  const dialog = new Modal(app)
+  dialog.setTitle('分享码已生成')
+  dialog.contentEl.createEl('p', { text: '无法自动写入剪贴板。请全选下面的内容手动复制，整段发给对方。' })
+  const field = dialog.contentEl.createEl('textarea')
+  field.readOnly = true
+  field.value = text
+  field.rows = 6
+  field.style.width = '100%'
+  const status = dialog.contentEl.createEl('p')
+  new Setting(dialog.contentEl).addButton(b => b.setButtonText('复制').setCta().onClick(async () => {
+    try {
+      await navigator.clipboard.writeText(text)
+      status.setText('已复制，可以关闭此窗口。')
+    } catch {
+      field.select()
+      status.setText('自动复制失败，请按 Ctrl+C 手动复制。')
+    }
+  })).addButton(b => b.setButtonText('关闭').onClick(() => dialog.close()))
+  dialog.open()
+}
+
+async function copyNoteShareCode(app, file, body) {
+  const data = validate(await buildPackage(app, file, body))
+  const code = await createShareCode(data)
+  await copyShareText(app, code)
 }
 
 class FileReady extends Modal {
@@ -841,6 +1026,27 @@ function offlineReceive(app, packet, value = '') {
   dialog.open()
 }
 
+function clipboardReceiver(plugin, box) {
+  box.createEl('h3', { text: '一键接收' })
+  box.createEl('p', { text: '对方点「复制分享码」后，把整段内容粘贴到下面并点「粘贴并导入」，即可导入正文、图片和批注。分享码直接导入，加密链接会先显示预览。分享码包含解密密钥，不统计次数，只接收可信来源。' })
+  const field = box.createEl('textarea')
+  field.placeholder = '粘贴 Taube 分享码或加密链接'
+  field.style.width = '100%'
+  field.rows = 3
+  new Setting(box)
+    .addButton(b => b.setButtonText('粘贴并导入').setCta().onClick(() => run(async () => {
+      const text = await inputOrClipboard(field)
+      await importSharedText(plugin, text)
+      field.value = ''
+      try { plugin.app.setting?.close?.() } catch {}
+    })))
+    .addButton(b => b.setButtonText('打开完整接收窗口').onClick(() => {
+      try { plugin.app.setting?.close?.() } catch {}
+      plugin.receive()
+    }))
+  box.createEl('p', { text: '离线密钥文件、TB- 密钥和旧版一次性密钥请在完整接收窗口中使用。' })
+}
+
 class ShareSettings extends PluginSettingTab {
   constructor(plugin) {
     super(plugin.app, plugin)
@@ -849,6 +1055,7 @@ class ShareSettings extends PluginSettingTab {
 
   display() {
     this.containerEl.empty()
+    clipboardReceiver(this.plugin, this.containerEl.createDiv())
     offlineHistory(this.plugin.app, this.containerEl.createDiv())
     if (supportsLocalTickets() && this.plugin.localShares().list().length) manageTickets(this.plugin, this.containerEl.createDiv())
   }
@@ -1259,8 +1466,21 @@ class Preview extends Modal {
     const box = this.contentEl
     box.createEl('h3', { text: data.title })
     box.createEl('p', { text: data.comments.length + ' 条批注及标记 · ' + data.images.length + ' 张图片' })
-    box.createEl('p', { text: exporting ? '密钥版在本机生成，不上传。下方「保存普通文件」生成无需密钥的明文副本。' : '只导入可信来源的文件。将创建独立副本并打开批注侧栏。' })
+    box.createEl('p', { text: exporting ? '分享码和密钥版在本机生成，不上传。下方「保存普通文件」生成无需密钥的明文副本。' : '只导入可信来源的文件。将创建独立副本并打开批注侧栏。' })
     if (data.skipped.length) box.createEl('p', { text: '未打包的嵌入内容：' + data.skipped.join('、') })
+    if (exporting) new Setting(box).setName('一键分享 · 复制分享码')
+      .setDesc('复制后把整段内容发给对方；对方在「设置 → Taube 笔记分享 → 一键接收」粘贴即可。分享码含密钥，不统计次数；太长或含图片时聊天软件可能发不下，可改用普通链接或离线文件。')
+      .addButton(b => b.setCta().setButtonText('复制分享码').onClick(async () => {
+        b.setDisabled(true).setButtonText('正在生成…')
+        let ok = false
+        await run(async () => {
+          const code = await createShareCode(data)
+          await copyShareText(app, code)
+          ok = true
+        })
+        if (ok) this.close()
+        b.setDisabled(false).setButtonText('复制分享码')
+      }))
     if (exporting) new Setting(box).setName('离线网页 · 浏览器直接阅读')
       .setDesc('网页含明文正文、图片及批注。发送 HTML 文件即可，支持双向跳转。')
       .addButton(b => b.setCta().setButtonText('导出离线网页').onClick(async () => {
@@ -1283,7 +1503,7 @@ class Preview extends Modal {
         this.close()
         issueDialog(plugin, data)
       })))
-    if (exporting) new Setting(box).setName('普通链接 · 需要联网').setDesc('点击后上传密文到 Filebin 或 Tmpfiles，不统计次数。').addButton(b =>
+    if (exporting) new Setting(box).setName('普通链接 · 需要联网').setDesc('上传密文到 Filebin 或 Tmpfiles 并复制链接；对方粘贴到「一键接收」即可导入，不统计次数。').addButton(b =>
       b.setButtonText('生成并复制加密链接').onClick(async () => {
         b.setDisabled(true).setButtonText('正在加密上传…')
         await run(async () => {
@@ -1330,7 +1550,19 @@ module.exports = class TaubeShare extends Plugin {
     this.registerObsidianProtocolHandler('taube-share', params => this.receive(protocol + params.code))
     this.addCommand({ id: 'export', name: '分享当前笔记（含侧栏批注）',
       editorCallback: (editor, view) => run(() => this.share(view.file, editor.getValue())) })
+    this.addCommand({ id: 'copy-share-code', name: '复制当前笔记分享码',
+      editorCallback: (editor, view) => run(async () => {
+        if (!view.file) throw Error('请先打开一篇 Markdown 笔记。')
+        await copyNoteShareCode(this.app, view.file, editor.getValue())
+      }) })
     this.addCommand({ id: 'import', name: '接收笔记（导入分享包）', callback: () => this.receive() })
+    this.addCommand({ id: 'import-share-code', name: '从剪贴板导入分享码', callback: () => run(async () => {
+      let text = ''
+      try { text = await navigator.clipboard.readText() } catch {
+        throw Error('无法读取剪贴板，请打开「设置 → Taube 笔记分享」粘贴分享码。')
+      }
+      await importSharedText(this, text)
+    }) })
     this.addRibbonIcon('package-open', '接收 Taube 分享', () => this.receive())
     this.registerEvent(this.app.workspace.on('file-menu', (menu, file) => {
       if (!(file instanceof TFile)) return
@@ -1338,6 +1570,11 @@ module.exports = class TaubeShare extends Plugin {
         .onClick(() => run(async () => {
           const view = this.app.workspace.getActiveViewOfType(MarkdownView)
           await this.share(file, view?.file === file ? view.editor.getValue() : await this.app.vault.read(file))
+        })))
+      if (file.extension === 'md') menu.addItem(item => item.setTitle('复制笔记分享码').setIcon('copy')
+        .onClick(() => run(async () => {
+          const view = this.app.workspace.getActiveViewOfType(MarkdownView)
+          await copyNoteShareCode(this.app, file, view?.file === file ? view.editor.getValue() : await this.app.vault.read(file))
         })))
       if (file.extension === 'taubeshare') menu.addItem(item => item.setTitle('导入分享包').setIcon('package-open')
         .onClick(() => run(async () => this.preview(await this.app.vault.read(file)))))
@@ -1349,9 +1586,20 @@ module.exports = class TaubeShare extends Plugin {
     const dialog = new Modal(this.app)
     dialog.setTitle('接收笔记')
     const field = dialog.contentEl.createEl('textarea')
-    field.placeholder = '粘贴 TB 密钥，或先选文件再输入密钥'
+    field.placeholder = '粘贴分享码、加密链接或 TB 密钥'
     field.style.width = '100%'
     field.value = link
+    new Setting(dialog.contentEl).setName('分享码或加密链接')
+      .setDesc('粘贴分享码或加密链接后点此按钮；分享码直接导入，加密链接会先显示预览。输入框为空时读取剪贴板，只接收可信来源。')
+      .addButton(b => b.setButtonText('粘贴并导入').setCta().onClick(async () => {
+        b.setDisabled(true).setButtonText('正在读取…')
+        await run(async () => {
+          const text = await inputOrClipboard(field)
+          await importSharedText(this, text)
+          dialog.close()
+        })
+        b.setDisabled(false).setButtonText('粘贴并导入')
+      }))
     new Setting(dialog.contentEl).setName('离线密钥版').setDesc('本库生成的文件可直接输入密钥。其他设备请先选择收到的 .taubeshare 文件。')
       .addButton(b => b.setButtonText('使用密钥').setCta().onClick(() => run(async () => {
         const id = await keyId(readSecret(field.value))
@@ -1370,23 +1618,6 @@ module.exports = class TaubeShare extends Plugin {
         redeemDialog(this, field.value)
         dialog.close()
       })))
-    new Setting(dialog.contentEl).setName('普通加密分享链接')
-      .setDesc('点击读取即确认从 Filebin 或 Tmpfiles 下载。请只接收来自可信发送者的链接。').addButton(b =>
-      b.setCta().setButtonText('读取链接').onClick(async () => {
-        b.setDisabled(true).setButtonText('下载解密中…')
-        await run(async () => {
-          taube(this.app)
-          if (field.value.trim().startsWith(oncePrefix) || /^[a-f0-9]{64}$/.test(field.value.trim())) {
-            redeemDialog(this, field.value)
-            dialog.close()
-            return
-          }
-          const text = await download(field.value)
-          this.preview(text)
-          dialog.close()
-        })
-        b.setDisabled(false).setButtonText('读取链接')
-      }))
     new Setting(dialog.contentEl).setName('微信、QQ 或邮件附件')
       .setDesc('先把 .taubeshare 文件下载到设备，再选择它。')
       .addButton(b => b.setButtonText('接收文件').onClick(() => {
