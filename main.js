@@ -1,4 +1,4 @@
-const { Plugin, PluginSettingTab, Modal, Setting, Notice, TFile, MarkdownView, normalizePath, requestUrl,
+const { Plugin, PluginSettingTab, Modal, Setting, Notice, TFile, MarkdownView, MarkdownRenderer, Component, normalizePath, requestUrl,
   arrayBufferToBase64, base64ToArrayBuffer } = require('obsidian')
 
 const format = 'taube-share/1'
@@ -910,8 +910,350 @@ function redeemDialog(plugin, value) {
   box.open()
 }
 
+// Build a standalone document from Obsidian's rendered Markdown. Copy only
+// reading elements, never plugin controls, local file URLs or executable markup.
+async function readingFragment(app, component, source, filePath, images) {
+  const raw = document.createElement('div')
+  const slots = []
+  const markdown = source.replace(referencesPattern(), (all, wiki, angle, plain) => {
+    const ref = wiki || angle || plain
+    const index = slots.push({ ref, image: images.get(ref) }) - 1
+    return '◈TAUBE' + index + '◈'
+  })
+  await MarkdownRenderer.render(app, markdown, raw, filePath, component)
+  const result = document.createElement('div')
+  const allowed = new Set('p br strong b em i s del u sup sub code pre hr ol ul li table thead tbody th tr td blockquote h1 h2 h3 h4 h5 h6 a mark div span details summary kbd'.split(' '))
+  function copy(node, parent) {
+    if (node.nodeType === 3) {
+      for (const chunk of node.data.split(/(◈TAUBE\d+◈)/g)) {
+        const slot = /^◈TAUBE(\d+)◈$/.exec(chunk)
+        const item = slot && slots[Number(slot[1])]
+        if (!item) parent.append(chunk)
+        else if (item.image) {
+          const img = document.createElement('img')
+          img.src = 'data:image/' + item.image.ext.toLowerCase().replace(/^jpg$/, 'jpeg') + ';base64,' + item.image.data
+          img.alt = '笔记插图'
+          parent.append(img)
+        } else parent.append('〔未嵌入附件〕')
+      }
+      return
+    }
+    if (node.nodeType !== 1 || node.matches('script,style,iframe,object,button,svg,.heading-collapse-indicator,.copy-code-button,.collapse-indicator')) return
+    if (node.matches('input[type=checkbox]')) parent.append(node.checked ? '☑ ' : '☐ ')
+    const tag = node.localName
+    const out = allowed.has(tag) ? document.createElement(tag) : parent
+    if (tag === 'a') {
+      const href = node.getAttribute('data-href') || node.getAttribute('href') || ''
+      if (href.startsWith('#')) out.dataset.jump = href.slice(1)
+      else if (/^https?:\/\//i.test(href)) {
+        out.href = href
+        out.target = '_blank'
+        out.rel = 'noopener noreferrer'
+      }
+    }
+    if (node.classList.contains('callout')) out.className = 'callout'
+    if (node.classList.contains('callout-title')) out.className = 'callout-title'
+    if (out !== parent) parent.append(out)
+    for (const child of node.childNodes) copy(child, out)
+  }
+  for (const child of raw.childNodes) copy(child, result)
+  return result
+}
+
+function readingText(text) {
+  return text.replace(/[\s*#>_=~`|\[\]!+-]/g, '')
+}
+
+function readingPosition(text, row) {
+  const original = locate(text, row)
+  if (original >= 0 || !row.selectedText) return original
+  // Recover a moved excerpt only if nearby text strongly distinguishes it.
+  const compact = s => readingText(s.normalize('NFKC'))
+  const matches = []
+  for (let i = text.indexOf(row.selectedText); i >= 0; i = text.indexOf(row.selectedText, i + 1)) {
+    const end = i + row.selectedText.length
+    const sides = [
+      [compact(row.contextBefore), compact(text.slice(Math.max(0, i - 80), i))],
+      [compact(row.contextAfter), compact(text.slice(end, end + 80))]
+    ]
+    let score = 0
+    for (const [old, current] of sides) {
+      for (let j = 0; j + 4 <= old.length; j++) {
+        if (current.includes(old.slice(j, j + 4))) score++
+      }
+    }
+    matches.push({ i, score })
+  }
+  matches.sort((a, b) => b.score - a.score)
+  return matches[0]?.score >= 8 && matches[0].score - (matches[1]?.score || 0) >= 6 ? matches[0].i : -1
+}
+
+function tagExcerpts(article, source, rows) {
+  const walker = document.createTreeWalker(article, NodeFilter.SHOW_TEXT)
+  const positions = []
+  let flat = ''
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    for (let offset = 0; offset < node.length; offset++) {
+      const char = readingText(node.data[offset])
+      if (!char) continue
+      flat += char
+      positions.push({ node, offset })
+    }
+  }
+  const segments = new Map()
+  for (const [id, row] of rows.entries()) {
+    const needle = readingText(row.selectedText)
+    if (!needle || row.pos < 0) continue
+    const before = readingText(source.slice(Math.max(0, row.pos - 150), row.pos))
+    const after = readingText(source.slice(row.pos + row.selectedText.length, row.pos + row.selectedText.length + 150))
+    let best = -1
+    let score = -1
+    for (let pos = flat.indexOf(needle); pos !== -1; pos = flat.indexOf(needle, pos + 1)) {
+      let left = 0
+      let right = 0
+      while (left < before.length && flat[pos - left - 1] === before.at(-1 - left)) left++
+      while (right < after.length && flat[pos + needle.length + right] === after[right]) right++
+      if (left + right > score) {
+        score = left + right
+        best = pos
+      } else if (left + right === score) best = -1
+    }
+    if (best < 0) continue
+    row.found = true
+    for (let i = best; i < best + needle.length;) {
+      const { node, offset } = positions[i]
+      while (i + 1 < best + needle.length && positions[i + 1].node === node) i++
+      if (!segments.has(node)) segments.set(node, [])
+      segments.get(node).push({ from: offset, to: positions[i++].offset + 1, id })
+    }
+  }
+  for (const [node, ranges] of segments) {
+    const cuts = [...new Set([0, node.length, ...ranges.flatMap(r => [r.from, r.to])])].sort((a,b) => a-b)
+    const fragment = document.createDocumentFragment()
+    for (let i = 1; i < cuts.length; i++) {
+      const start = cuts[i-1]
+      let child = document.createTextNode(node.data.slice(start, cuts[i]))
+      for (const range of ranges.filter(r => r.from <= start && r.to > start)) {
+        const row = rows[range.id]
+        const mark = document.createElement('span')
+        mark.dataset.row = range.id
+        mark.className = 'excerpt ' + row.markType
+        mark.style.setProperty('--ink', row.tint)
+        mark.append(child)
+        child = mark
+      }
+      fragment.append(child)
+    }
+    node.replaceWith(fragment)
+  }
+}
+
+async function makeReader(app, data, path) {
+  const images = new Map()
+  for (const img of data.images) for (const ref of img.refs) images.set(ref, img)
+  const component = new Component()
+  component.load()
+  try {
+    const body = data.body.replace(/^\uFEFF?---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, '')
+    const article = await readingFragment(app, component, body, path, images)
+    const rows = data.comments.map(c => ({
+      ...c, pos: readingPosition(data.body, c),
+      tint: /^#[0-9a-f]{6}$/i.test(c.color) ? c.color : '#9455a4'
+    })).sort((a,b) => a.pos - b.pos)
+    const headings = [...article.querySelectorAll('h1,h2,h3,h4,h5,h6')]
+    const outline = document.createElement('div')
+    for (const [index, heading] of headings.entries()) {
+      heading.id = 'chapter-' + index
+      const a = document.createElement('a')
+      a.href = '#' + heading.id
+      a.textContent = heading.textContent.trim()
+      a.style.paddingLeft = Math.max(0, Number(heading.tagName[1]) - 2) * 12 + 10 + 'px'
+      outline.append(a)
+    }
+    for (const link of article.querySelectorAll('[data-jump]')) {
+      let name = link.dataset.jump
+      try { name = decodeURIComponent(name) } catch {}
+      // CJK radical forms can survive NFKC in headings copied from PDFs.
+      const key = text => readingText(text.normalize('NFKC')).replaceAll('⻩', '黄')
+      const candidates = headings.filter(h => key(h.textContent).startsWith(key(name)))
+      const heading = candidates.find(h => key(h.textContent) === key(name)) ||
+        (candidates.length === 1 ? candidates[0] : null)
+      if (heading) link.href = '#' + heading.id
+      delete link.dataset.jump
+    }
+    tagExcerpts(article, data.body, rows)
+    const cards = document.createElement('div')
+    for (const [index, row] of rows.entries()) {
+      const card = document.createElement('section')
+      card.dataset.card = index
+      card.tabIndex = 0
+      card.style.setProperty('--ink', row.tint)
+      const excerpt = document.createElement('strong')
+      excerpt.textContent = (row.found ? '' : '待定位 · ') + row.selectedText.replace(/\*\*|==|^#+\s*/g, '')
+      card.append(excerpt)
+      if (row.comment.trim()) card.append(await readingFragment(app, component, row.comment, path, images))
+      else card.dataset.only = 'true'
+      cards.append(card)
+    }
+    const title = document.createElement('div')
+    title.textContent = data.title
+    return { html: readerPage(title.innerHTML, article.innerHTML, outline.innerHTML, cards.innerHTML),
+      missing: rows.filter(r => !r.found).length }
+  } finally {
+    component.unload()
+  }
+}
+
+function startReader() {
+  const find = selector => document.querySelector(selector)
+  const all = selector => [...document.querySelectorAll(selector)]
+  const cards = all('[data-card]')
+  const mobile = () => matchMedia('(max-width: 800px)').matches
+  const query = find('#query')
+  const includeMarks = find('#marks')
+  const sheet = find('aside')
+  let visible = []
+  let current
+  function filter() {
+    const term = query.value.trim().toLowerCase()
+    visible = cards.filter(card => {
+      card.hidden = (!includeMarks.checked && card.dataset.only) || !card.textContent.toLowerCase().includes(term)
+      return !card.hidden
+    })
+    const index = visible.indexOf(current)
+    find('#count').textContent = index < 0 ? visible.length + ' 条' : (index + 1) + ' / ' + visible.length
+    find('#prev').disabled = find('#next').disabled = !visible.length
+  }
+  function select(card, fromText) {
+    if (!card) return
+    current = card
+    all('.selected').forEach(el => el.classList.remove('selected'))
+    if (fromText && card.hidden) {
+      if (card.dataset.only) includeMarks.checked = true
+      query.value = ''
+    }
+    filter()
+    card.classList.add('selected')
+    const marks = all('[data-row="' + card.dataset.card + '"]')
+    for (const mark of marks) mark.classList.add('selected')
+    if (marks.length && !fromText) {
+      if (mobile()) sheet.classList.remove('opened')
+      marks[0].scrollIntoView({ block: 'center' })
+    }
+    if (fromText) {
+      document.body.classList.remove('wide')
+      sheet.classList.add('opened')
+    }
+    card.scrollIntoView({ block: 'nearest' })
+    find('#count').textContent = marks.length ? find('#count').textContent : '待定位'
+  }
+  query.oninput = includeMarks.onchange = filter
+  includeMarks.checked = !cards.some(c => !c.dataset.only)
+  for (const card of cards) {
+    card.onclick = e => { if (!e.target.closest('a,img')) select(card, false) }
+    card.onkeydown = e => { if (e.key === 'Enter') select(card, false) }
+  }
+  find('article').onclick = e => {
+    const mark = e.target.closest('[data-row]')
+    if (mark) {
+      e.preventDefault()
+      select(cards[Number(mark.dataset.row)], true)
+    }
+  }
+  for (const step of [-1,1]) {
+    find(step < 0 ? '#prev' : '#next').onclick = () => {
+      const i = visible.indexOf(current)
+      select(visible[(i < 0 ? (step > 0 ? 0 : visible.length - 1) : i + step + visible.length) % visible.length], false)
+    }
+  }
+  const nav = find('nav')
+  find('#toc').onclick = () => nav.hidden = !nav.hidden
+  nav.onclick = () => nav.hidden = true
+  find('#notes').onclick = () => {
+    nav.hidden = true
+    if (mobile()) sheet.classList.toggle('opened')
+    else document.body.classList.toggle('wide')
+  }
+  find('#theme').onclick = () => document.body.classList.toggle('dark')
+  const zoom = find('dialog')
+  document.addEventListener('click', e => {
+    if (!e.target.closest('nav,#toc')) nav.hidden = true
+    if (e.target.matches('article img,aside img')) {
+      zoom.querySelector('img').src = e.target.src
+      zoom.showModal()
+    }
+  })
+  zoom.onclick = () => zoom.close()
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape') {
+      nav.hidden = true
+      sheet.classList.remove('opened')
+    }
+  })
+  filter()
+}
+
+function readerPage(title, article, outline, cards) {
+  return `<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>${title}</title>
+<style>
+*{box-sizing:border-box}
+:root{font:15px/1.65 system-ui,"Microsoft YaHei",sans-serif;--bar:58px;--side:clamp(310px,27vw,430px)}
+body{--bg:#fff;--panel:#f6f5f8;--line:#e3dfe7;--text:#28252e;--muted:#716a7b;--accent:#814897;--hover:#f2eafa;background:var(--bg);color:var(--text);margin:0}
+body.dark{--bg:#212126;--panel:#29292f;--line:#41414a;--text:#ebe9ef;--muted:#b4aebe;--accent:#d1a5ec;--hover:#413350;color-scheme:dark}
+header,aside,nav{position:fixed;background:var(--panel);z-index:2}
+header,.tools{display:flex;align-items:center;gap:8px}
+header{inset:0 0 auto;height:var(--bar);padding:0 18px;border-bottom:1px solid var(--line);z-index:4}
+header b{flex:1;white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+button,input{font:inherit;color:inherit;border:1px solid var(--line);border-radius:7px;padding:5px 10px;background:var(--bg)}
+button,section,label,.excerpt{cursor:pointer}
+button:hover,section:hover,nav a:hover{background:var(--hover)}
+button:disabled{opacity:.5}
+a{color:var(--accent);text-underline-offset:3px}
+nav{top:var(--bar);bottom:0;width:min(360px,90vw);overflow:auto;box-shadow:2px 8px 25px #0002;padding:12px;z-index:3}
+nav a{display:block;padding:5px;text-decoration:none}
+main{margin-right:var(--side);padding:calc(var(--bar) + 28px) 5vw 40vh}
+article{font-size:17px;line-height:1.88;max-width:860px;margin:auto}
+article,section{overflow-wrap:anywhere}
+h1,h2,h3,h4,h5,h6{line-height:1.45;scroll-margin-top:78px;color:var(--accent);margin:1.5em 0 .55em}
+h1{margin-top:0;font-size:1.95em}h2{font-size:1.45em}h3{font-size:1.22em}
+p{margin:.55em 0}ul,ol{padding-left:1.45em;margin:.4em 0}
+li::marker{color:var(--accent)}
+hr{border:0;border-top:1px solid var(--line);margin:2em 0}
+blockquote,.callout{padding:.25em 1em;margin:.8em 0;background:var(--panel);border-left:3px solid var(--accent)}
+.callout-title{font-weight:700}
+table{display:block;overflow:auto;border-collapse:collapse}td,th{border:1px solid var(--line);padding:5px}
+pre{overflow:auto;background:var(--panel);padding:12px}
+img{max-width:100%;cursor:zoom-in}dialog{padding:0;border:none;background:transparent}dialog::backdrop{background:#000b}dialog img{max-height:90vh;cursor:zoom-out}
+mark{background:#ffcd4566;color:inherit}
+.excerpt{background:color-mix(in srgb,var(--ink) 24%,transparent);border-radius:3px}
+.underline{text-decoration:underline 2px var(--ink);text-underline-offset:4px;background:none}
+.bold{font-weight:800;color:var(--ink);background:none}
+.excerpt.selected{outline:2px solid var(--ink);background:color-mix(in srgb,var(--ink) 40%,transparent)}
+aside{right:0;top:var(--bar);bottom:0;width:var(--side);border-left:1px solid var(--line);display:flex;flex-direction:column;padding:15px 13px 0}
+#query{width:100%}.tools{justify-content:space-between;font-size:14px;margin:10px 0}
+label{font-size:13px;color:var(--muted);margin-bottom:10px}
+#cards{overflow:auto;overscroll-behavior:contain;padding:3px 4px 40px}
+section{border:1px solid var(--line);border-left:4px solid var(--ink);background:var(--bg);border-radius:8px;padding:12px;margin-bottom:12px}
+section>strong{font-size:14px;color:var(--muted);font-weight:500}
+section.selected{outline:2px solid var(--ink)}
+@media(min-width:801px){.wide aside{display:none}.wide main{margin:0}}
+@media(max-width:800px){header{padding:0 8px;gap:5px}button{font-size:14px;padding:5px 8px}main{margin:0;padding:76px 16px 50vh}article{font-size:16px}aside{display:none;top:48%;width:100%;border-radius:18px 18px 0 0;box-shadow:0 -6px 24px #0002}aside.opened{display:flex}}
+</style></head><body>
+<header><button id="toc">目录</button><b>${title}</b><button id="theme">明暗</button><button id="notes">批注</button></header>
+<nav hidden>${outline}</nav>
+<main><article><h1>${title}</h1>${article}</article></main>
+<aside><input id="query" type="search" placeholder="搜索原文摘录或批注" aria-label="搜索批注"><div class="tools"><button id="prev">上一条</button><span id="count"></span><button id="next">下一条</button></div>
+<label><input type="checkbox" id="marks"> 包含纯标记</label><div id="cards">${cards}</div></aside>
+<dialog><img alt="查看大图"></dialog>
+<script>(${startReader.toString()})()</script></body></html>`
+}
+
 class Preview extends Modal {
-  constructor(app, data, exporting, action, plugin) {
+  constructor(app, data, exporting, action, plugin, sourcePath) {
     super(app)
     this.setTitle(exporting ? '分享当前笔记' : '导入分享包')
     const box = this.contentEl
@@ -919,6 +1261,16 @@ class Preview extends Modal {
     box.createEl('p', { text: data.comments.length + ' 条批注及标记 · ' + data.images.length + ' 张图片' })
     box.createEl('p', { text: exporting ? '密钥版在本机生成，不上传。下方「保存普通文件」生成无需密钥的明文副本。' : '只导入可信来源的文件。将创建独立副本并打开批注侧栏。' })
     if (data.skipped.length) box.createEl('p', { text: '未打包的嵌入内容：' + data.skipped.join('、') })
+    if (exporting) new Setting(box).setName('离线网页 · 浏览器直接阅读')
+      .setDesc('网页含明文正文、图片及批注。发送 HTML 文件即可，支持双向跳转。')
+      .addButton(b => b.setCta().setButtonText('导出离线网页').onClick(async () => {
+        b.setDisabled(true).setButtonText('正在生成…')
+        await run(async () => {
+          await plugin.exportReader(data, sourcePath)
+          this.close()
+        })
+        b.setDisabled(false).setButtonText('导出离线网页')
+      }))
     if (exporting) new Setting(box).setName('离线加密分享').setDesc('一份文件，可给多人分别生成密钥。')
       .addButton(b => b.setCta().setButtonText('生成离线密钥').onClick(() => {
         this.close()
@@ -1061,6 +1413,27 @@ module.exports = class TaubeShare extends Plugin {
     new Preview(this.app, data, false, () => restore(this.app, data)).open()
   }
 
+  async exportReader(data, sourcePath) {
+    const { html, missing } = await makeReader(this.app, data, sourcePath)
+    const vault = this.app.vault
+    await prepareFolder(vault, outbox)
+    const path = await unused(vault, outbox + '/' + titleFor(data.title), '.html')
+    await vault.create(path, html)
+    const dialog = new Modal(this.app)
+    dialog.setTitle('网页已生成')
+    dialog.contentEl.createEl('p', { text: path })
+    dialog.contentEl.createEl('p', { text: '发送这个文件。对方下载后用浏览器打开，聊天软件预览可能无法跳转。' })
+    if (missing) dialog.contentEl.createEl('p', { text: missing + ' 条标记未能准确定位，已在侧栏注明。' })
+    if (window.require && vault.adapter.getFullPath) {
+      const full = vault.adapter.getFullPath(path)
+      const shell = window.require('electron').shell
+      new Setting(dialog.contentEl)
+        .addButton(b => b.setButtonText('浏览器打开').onClick(() => shell.openPath(full)))
+        .addButton(b => b.setCta().setButtonText('定位文件').onClick(() => shell.showItemInFolder(full)))
+    }
+    dialog.open()
+  }
+
   async share(file, body) {
     const data = validate(await buildPackage(this.app, file, body))
     new Preview(this.app, data, true, async () => {
@@ -1070,6 +1443,6 @@ module.exports = class TaubeShare extends Plugin {
       const text = JSON.stringify(data)
       await vault.create(path, text)
       new FileReady(this.app, path, text).open()
-    }, this).open()
+    }, this, file.path).open()
   }
 }
